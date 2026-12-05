@@ -1,73 +1,114 @@
-"""CLI entry point.
-
-Usage:
-    python main.py "https://www.youtube.com/watch?v=..." \
-        --num-clips 3 --aspect-ratio 9:16
-"""
-import argparse
+import os
 import json
-import sys
+import asyncio
+import requests
+import edge_tts
+from google import genai
+from moviepy import ImageClip, AudioFileClip, concatenate_videoclips
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
-# Windows uses 'charmap' by default, which can't encode Unicode characters
-# like →. Reconfigure stdout/stderr to UTF-8 so output works on all platforms.
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# ১. API Keys লোড করা
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")
+YT_CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
+YT_CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
+YT_REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
 
-from shorts_generator import generate_shorts
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="AI YouTube Shorts Generator")
-    parser.add_argument("url", help="YouTube URL, file:// URL, or local file path")
-    parser.add_argument(
-        "--mode",
-        choices=["api", "local"],
-        default="api",
-        help="api (default, MuAPI) or local (remote URL, file://, or local path + faster-whisper + LLM provider + ffmpeg).",
+# ২. Gemini দিয়ে স্ক্রিপ্ট, ইমেজ প্রম্পট ও YouTube SEO তৈরি
+def generate_content():
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = """
+    Create a viral 30-second YouTube Short script about an amazing mind-blowing psychology or science fact in English.
+    Return ONLY valid JSON with this exact structure (no markdown):
+    {
+      "title": "Catchy YouTube Shorts Title #shorts",
+      "description": "Engaging 2-line description with #shorts #facts #viral",
+      "scenes": [
+        {"narration": "Sentence 1.", "image_prompt": "Detailed vertical 9:16 cinematic digital art prompt for scene 1"},
+        {"narration": "Sentence 2.", "image_prompt": "Detailed vertical 9:16 cinematic digital art prompt for scene 2"},
+        {"narration": "Sentence 3.", "image_prompt": "Detailed vertical 9:16 cinematic digital art prompt for scene 3"},
+        {"narration": "Sentence 4.", "image_prompt": "Detailed vertical 9:16 cinematic digital art prompt for scene 4"}
+      ]
+    }
+    """
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
     )
-    parser.add_argument("--num-clips", type=int, default=3, help="How many shorts to render (default: 3)")
-    parser.add_argument("--aspect-ratio", default="9:16", help="Output aspect ratio (default: 9:16)")
-    parser.add_argument("--format", default="720", help="Source download resolution: 360 / 480 / 720 / 1080 (default: 720)")
-    parser.add_argument("--language", default=None, help="Force Whisper language code, e.g. 'en' (default: auto-detect)")
-    parser.add_argument("--output-json", default=None, help="Write the full result JSON to this path")
-    args = parser.parse_args()
+    text = response.text.strip().removeprefix("```json").removesuffix("```").strip()
+    return json.loads(text)
 
-    try:
-        result = generate_shorts(
-            youtube_url=args.url,
-            num_clips=args.num_clips,
-            aspect_ratio=args.aspect_ratio,
-            download_format=args.format,
-            language=args.language,
-            mode=args.mode,
-        )
-    except Exception as e:
-        print(f"\nFAILED: {e}", file=sys.stderr)
-        return 1
+# ৩. Pollinations.ai দিয়ে ছবি ডাউনলোড
+def download_image(prompt, filename):
+    encoded_prompt = requests.utils.quote(prompt)
+    url = f"https://pollinations.ai{encoded_prompt}?width=1080&height=1920&nologo=true"
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    res = requests.get(url, headers=headers, timeout=60)
+    with open(filename, "wb") as f:
+        f.write(res.content)
 
-    print("\n" + "=" * 72)
-    print(f"Mode:          {result.get('mode', args.mode)}")
-    print(f"Source video:  {result['source_video_url']}")
-    print(f"Highlights:    {len(result['highlights'])} candidates → kept top {len(result['shorts'])}")
-    print("=" * 72)
-    for i, s in enumerate(result["shorts"], 1):
-        print(f"\n#{i}  score={s.get('score')}  {s.get('start_time'):.1f}s → {s.get('end_time'):.1f}s")
-        print(f"     title:  {s.get('title')}")
-        print(f"     hook:   {s.get('hook_sentence')}")
-        if s.get("clip_url"):
-            print(f"     clip:   {s['clip_url']}")
-        else:
-            print(f"     clip:   FAILED ({s.get('error')})")
+# ৪. Edge-TTS দিয়ে ফ্রি ভয়েসওভার তৈরি
+async def create_voice(text, filename):
+    communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
+    await communicate.save(filename)
 
-    if args.output_json:
-        with open(args.output_json, "w") as f:
-            json.dump(result, f, indent=2)
-        print(f"\nFull JSON written to {args.output_json}")
+# ৫. ছবি ও ভয়েস যুক্ত করে ভিডিও রেন্ডার করা
+async def build_video(data):
+    clips = []
+    for idx, scene in enumerate(data["scenes"]):
+        img_path = f"scene_{idx}.jpg"
+        aud_path = f"scene_{idx}.mp3"
+        
+        download_image(scene["image_prompt"], img_path)
+        await create_voice(scene["narration"], aud_path)
+        
+        audio_clip = AudioFileClip(aud_path)
+        img_clip = ImageClip(img_path).with_duration(audio_clip.duration).with_audio(audio_clip)
+        clips.append(img_clip)
+        
+    final_video = concatenate_videoclips(clips, method="compose")
+    output_file = "final_short.mp4"
+    final_video.write_videofile(output_file, fps=24, codec="libx264", audio_codec="aac")
+    return output_file
 
-    return 0
+# ৬. YouTube-এ অটো আপলোড
+def upload_to_youtube(video_path, title, description):
+    creds = Credentials(
+        token=None,
+        refresh_token=YT_REFRESH_TOKEN,
+        token_uri="https://googleapis.com",
+        client_id=YT_CLIENT_ID,
+        client_secret=YT_CLIENT_SECRET,
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+    
+    body = {
+        "snippet": {
+            "title": title[:100],
+            "description": description,
+            "tags": ["shorts", "facts", "ai", "viral"],
+            "categoryId": "22"
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False
+        }
+    }
+    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = request.execute()
+    print("Uploaded successfully! Video ID:", response["id"])
 
+async def main():
+    print("Generating script...")
+    data = generate_content()
+    print("Building video...")
+    video_file = await build_video(data)
+    print("Uploading to YouTube...")
+    upload_to_youtube(video_file, data["title"], data["description"])
 
 if __name__ == "__main__":
-    sys.exit(main())
+    asyncio.run(main())
+    
